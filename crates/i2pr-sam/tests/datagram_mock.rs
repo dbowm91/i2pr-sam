@@ -574,7 +574,9 @@ async fn l_forwarded_datagram_session_keeps_its_control_socket_open_until_close(
 
 #[tokio::test]
 async fn forwarded_datagram_requires_trusted_endpoint_and_bounds_decoded_payload() {
-    use i2pr_sam::{DatagramTransport, ReceivedDatagram, SamError, SessionDestination, SessionStyle};
+    use i2pr_sam::{
+        DatagramTransport, ReceivedDatagram, SamError, SessionDestination, SessionStyle,
+    };
 
     let bridge = support::MockBridge::start_with(vec![
         vec![Rule::line(Match::starts_with("HELLO VERSION"), HELLO_REPLY)],
@@ -609,7 +611,10 @@ async fn forwarded_datagram_requires_trusted_endpoint_and_bounds_decoded_payload
         .unwrap();
     let destination = ("127.0.0.1", forwarding_port(&bridge, 1));
     let frame = format!("{THIRD_DESTINATION} FROM_PORT=1 TO_PORT=2\nfake");
-    untrusted.send_to(frame.as_bytes(), destination).await.unwrap();
+    untrusted
+        .send_to(frame.as_bytes(), destination)
+        .await
+        .unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(100), session.recv())
             .await
@@ -617,7 +622,10 @@ async fn forwarded_datagram_requires_trusted_endpoint_and_bounds_decoded_payload
     );
     for payload in ["", "12345"] {
         let frame = format!("{THIRD_DESTINATION}\n{payload}");
-        trusted.send_to(frame.as_bytes(), destination).await.unwrap();
+        trusted
+            .send_to(frame.as_bytes(), destination)
+            .await
+            .unwrap();
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), session.recv())
                 .await
@@ -626,7 +634,10 @@ async fn forwarded_datagram_requires_trusted_endpoint_and_bounds_decoded_payload
         ));
     }
     let frame = format!("{THIRD_DESTINATION} FROM_PORT=1 TO_PORT=2\nreal");
-    trusted.send_to(frame.as_bytes(), destination).await.unwrap();
+    trusted
+        .send_to(frame.as_bytes(), destination)
+        .await
+        .unwrap();
     match tokio::time::timeout(Duration::from_secs(2), session.recv())
         .await
         .unwrap()
