@@ -26,23 +26,6 @@ pub fn destination_hash(destination: &Destination) -> Result<DestinationHash, Sa
     Ok(DestinationHash::new(hasher.finalize().into()))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use base64::engine::general_purpose::STANDARD;
-
-    #[test]
-    fn destination_hash_accepts_the_i2p_base64_alphabet() {
-        let standard = STANDARD.encode([0xfb, 0xef, 0xff]);
-        assert_eq!(standard, "++//");
-        let i2p = Destination::new("--~~").unwrap();
-        assert_eq!(
-            destination_hash(&i2p).unwrap(),
-            destination_hash(&Destination::new(standard).unwrap()).unwrap()
-        );
-    }
-}
-
 /// A concrete public Destination together with its canonical hash.
 ///
 /// `Debug` prints the hash and the destination, never key material, so identity may be
@@ -171,4 +154,21 @@ pub enum IdentityFailure {
     Malformed,
     /// `NAMING LOOKUP NAME=ME` failed even though the session exists.
     LookupFailed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+
+    #[test]
+    fn destination_hash_accepts_the_i2p_base64_alphabet() {
+        let standard = STANDARD.encode([0xfb, 0xef, 0xff]);
+        assert_eq!(standard, "++//");
+        let i2p = Destination::new("--~~").unwrap();
+        assert_eq!(
+            destination_hash(&i2p).unwrap(),
+            destination_hash(&Destination::new(standard).unwrap()).unwrap()
+        );
+    }
 }

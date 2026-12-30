@@ -348,3 +348,70 @@ async fn m_shared_session_rejects_routing_options_duplicate_ids_and_duplicate_li
     bridge.assert_scripts_clean();
     owner.close().await;
 }
+
+#[tokio::test]
+async fn shared_forwarded_datagram_checks_source_and_decoded_payload_bound() {
+    use i2pr_sam::ReceivedDatagram;
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+
+    let bridge = support::MockBridge::start_with(vec![
+        utility_script(),
+        owner_script(&naming_me_ok(OWNER_DESTINATION), 1),
+    ])
+    .await;
+    let trusted = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let untrusted = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut config = bridge.client_config();
+    config.datagram_endpoint = trusted.local_addr().unwrap();
+    config.max_datagram_bytes = 4;
+    let client = i2pr_sam::SamClient::connect(config).await.unwrap();
+    let owner = client
+        .create_shared_session(
+            &SessionDestination::Transient,
+            "owner",
+            SharedDialect::Master,
+            &[],
+        )
+        .await
+        .unwrap();
+    let child = owner
+        .add_child(
+            "udp",
+            SessionStyle::Raw,
+            &[("HEADER".into(), "false".into())],
+        )
+        .await
+        .unwrap();
+    let port: u16 = bridge
+        .connection(1)
+        .written_text()
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("PORT=")?.parse().ok())
+        .unwrap();
+    let destination = ("127.0.0.1", port);
+    untrusted.send_to(b"fake", destination).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), child.recv_datagram())
+            .await
+            .is_err()
+    );
+    trusted.send_to(b"12345", destination).await.unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), child.recv_datagram())
+            .await
+            .unwrap(),
+        Err(SamError::Rejected(_))
+    ));
+    trusted.send_to(b"real", destination).await.unwrap();
+    match tokio::time::timeout(Duration::from_secs(2), child.recv_datagram())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        ReceivedDatagram::Raw(message) => assert_eq!(message.payload, b"real"),
+        other => panic!("expected raw datagram, got {other:?}"),
+    }
+    owner.close().await;
+    bridge.assert_scripts_clean();
+}
