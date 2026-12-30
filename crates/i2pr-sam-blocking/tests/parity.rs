@@ -214,7 +214,10 @@ fn blocking_udp_datagram_raw_d2_and_d3_keep_payload_and_trust_semantics() {
     let d2 = session_script("DATAGRAM2", "d2", vec![]);
     let d3 = session_script("DATAGRAM3", "d3", vec![]);
     let (_fixture_runtime, bridge) = fixture(vec![utility(), datagram, raw, d2, d3]);
-    let client = blocking_client(&bridge);
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut config = bridge.client_config();
+    config.datagram_endpoint = sender.local_addr().unwrap();
+    let client = BlockingClient::connect(config).unwrap();
     let source_hash = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
     for (index, id, style, source) in [
@@ -240,7 +243,6 @@ fn blocking_udp_datagram_raw_d2_and_d3_keep_payload_and_trust_semantics() {
         .unwrap();
         let mut session = session;
         session.set_recv_timeout(Duration::from_secs(2));
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         let local_port = forwarding_port(&bridge, index);
         let wire = if style == SessionStyle::Raw {
             b"FROM_PORT=7\nTO_PORT=8\nPROTOCOL=16\n\nwire-raw".to_vec()
@@ -272,7 +274,6 @@ fn blocking_udp_datagram_raw_d2_and_d3_keep_payload_and_trust_semantics() {
             }
             other => panic!("unexpected source trust for {style:?}: {other:?}"),
         }
-        drop(sender);
     }
     bridge.assert_scripts_clean();
 }

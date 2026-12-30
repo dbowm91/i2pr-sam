@@ -68,6 +68,16 @@ DATAGRAM2 and DATAGRAM3 are refused for the control-socket transport before any 
 sent, because the specification excludes the v1/v2 mechanism for those styles. Shared
 subsessions never expose the control-socket datagram path at all.
 
+For UDP forwarding (ordinary sessions and shared children), `ClientConfig.datagram_endpoint`
+must be the trusted bridge's exact UDP source address and port as well as its send endpoint.
+Packets from any other endpoint are discarded before the advertised source is parsed.
+The client never learns a source from the first received packet. A bridge that forwards
+from a different endpoint is not compatible with this policy; use the ordinary control-socket
+transport where supported instead. This check is not cryptographic UDP authentication:
+keep the bridge and forwarding socket on a trusted local network and protect against
+source spoofing. The decoded payload must be nonempty and within `max_datagram_bytes`
+regardless of the forwarding header size.
+
 Forwarded RAW metadata is conditional: with `HEADER=true` (the default from SAM 3.2) the
 bridge prepends FROM_PORT/TO_PORT/PROTOCOL; without it the datagram is bare payload and the
 client reports the session's configured protocol rather than inventing wire metadata.
@@ -79,6 +89,12 @@ A non-silent `STREAM ACCEPT` is followed by the router's peer identity block
 consumes that block and exposes it as `SamStream::peer()`; the first bytes read from the
 stream are always application payload. Use `accept_with(true)` for `SILENT=true` accepts,
 where no block is sent.
+
+An ordinary request/response control connection's write, flush and reply share the configured
+control timeout. A timeout,
+cancellation or framing error invalidates that request/response connection so a delayed reply
+cannot answer a later request. Reconnect the client or recreate the affected session before
+retrying; this does not retry an application payload.
 
 ## Capability is learned, not assumed
 
@@ -125,6 +141,13 @@ exhaust the line budget. Control-socket datagram deliveries land in a queue boun
 message count and bytes; overflow drops the newest delivery and increments a counter that
 `dropped_datagrams()` and `resource_usage()` expose. Router-controlled input never drives
 unbounded growth, and no peer-controlled panic path exists.
+
+For a control-socket datagram link, writes and command replies are serialized within the
+configured control timeout. Timed-out or cancelled framed writes close the link; the library
+never retries an application payload. An invalid delivery header or an incomplete declared
+payload also ends the link because the next frame boundary cannot be trusted. Closing or
+dropping a control datagram session releases its reader and writer; create a new session
+explicitly to recover.
 
 ## Resource observability
 

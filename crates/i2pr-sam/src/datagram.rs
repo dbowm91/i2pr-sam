@@ -165,6 +165,34 @@ pub struct ForwardedMetadata {
     pub protocol: I2pProtocol,
 }
 
+pub(crate) async fn recv_forwarded(
+    socket: &tokio::net::UdpSocket,
+    trusted_endpoint: std::net::SocketAddr,
+    style: SessionStyle,
+    metadata: ForwardedMetadata,
+    max_payload: usize,
+) -> Result<ReceivedDatagram, SamError> {
+    let mut packet = vec![0; 65_536];
+    loop {
+        let (size, source) = socket.recv_from(&mut packet).await?;
+        if source != trusted_endpoint {
+            continue;
+        }
+        let datagram = decode_forwarded_datagram(style, metadata, &packet[..size])?;
+        let payload_len = match &datagram {
+            ReceivedDatagram::Authenticated(message) => message.payload.len(),
+            ReceivedDatagram::Unverified(message) => message.payload.len(),
+            ReceivedDatagram::Raw(message) => message.payload.len(),
+        };
+        if payload_len == 0 || payload_len > max_payload {
+            return Err(SamError::Rejected(
+                "received datagram payload outside configured bounds".into(),
+            ));
+        }
+        return Ok(datagram);
+    }
+}
+
 /// Decode a UDP-forwarded datagram.
 ///
 /// When `metadata.header` is false a forwarded RAW datagram is bare payload, so port and

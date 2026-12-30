@@ -208,10 +208,15 @@ async fn n_oversized_size_claim_is_refused_without_allocating_the_claimed_bytes(
     fresh.close().await;
 }
 
-/// N: a delivery line that violates its own framing must not desynchronise the stream.
+/// N: an ambiguous delivery frame must close its link, not reinterpret trailing bytes.
 #[tokio::test]
-async fn n_malformed_delivery_header_does_not_desynchronise_later_deliveries() {
+async fn n_malformed_delivery_header_closes_link_without_poisoning_fresh_session() {
     let good = datagram_delivery(THIRD_DESTINATION, 3, 4, b"intact");
+    let mut ambiguous = bytes(&format!(
+        "DATAGRAM RECEIVED DESTINATION={THIRD_DESTINATION} FROM_PORT=nine\n"
+    ));
+    ambiguous.extend_from_slice(b"RAW RECEIVED SIZE=abc\n");
+    ambiguous.extend_from_slice(&good);
     let bridge = support::MockBridge::start_with(vec![
         utility_script(),
         vec![
@@ -224,11 +229,18 @@ async fn n_malformed_delivery_header_does_not_desynchronise_later_deliveries() {
                 Match::exact("NAMING LOOKUP NAME=ME"),
                 &naming_me_ok(OWNER_DESTINATION),
             ),
-            // No SIZE, and an unparsable port: the frame must be skipped whole.
-            Rule::push(bytes(&format!(
-                "DATAGRAM RECEIVED DESTINATION={THIRD_DESTINATION} FROM_PORT=nine\n"
-            ))),
-            Rule::push(bytes("RAW RECEIVED SIZE=abc\n")),
+            Rule::push(ambiguous),
+        ],
+        vec![
+            Rule::line(Match::starts_with("HELLO VERSION"), HELLO_REPLY),
+            Rule::line(
+                Match::starts_with("SESSION CREATE STYLE=DATAGRAM ID=fresh"),
+                SESSION_OK,
+            ),
+            Rule::line(
+                Match::exact("NAMING LOOKUP NAME=ME"),
+                &naming_me_ok(OWNER_DESTINATION),
+            ),
             Rule::push(good),
         ],
     ])
@@ -247,9 +259,28 @@ async fn n_malformed_delivery_header_does_not_desynchronise_later_deliveries() {
         .await
         .unwrap();
 
-    match tokio::time::timeout(Duration::from_secs(3), session.recv())
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), session.recv())
+            .await
+            .expect("ambiguous framing must terminate the link"),
+        Err(i2pr_sam::SamError::Closed)
+    ));
+    assert_eq!(session.queued_datagrams().await, 0);
+    session.close().await;
+
+    let fresh = client
+        .create_datagram_session_with(
+            &i2pr_sam::SessionDestination::Transient,
+            "fresh",
+            i2pr_sam_proto::SessionStyle::Datagram,
+            i2pr_sam::DatagramTransport::ControlSocketV1,
+            &[],
+        )
         .await
-        .expect("a valid delivery behind a malformed one must still arrive")
+        .unwrap();
+    match tokio::time::timeout(Duration::from_secs(3), fresh.recv())
+        .await
+        .expect("an unrelated link must still receive its intact payload")
         .unwrap()
     {
         i2pr_sam_proto::ReceivedDatagram::Authenticated(message) => {
@@ -258,11 +289,11 @@ async fn n_malformed_delivery_header_does_not_desynchronise_later_deliveries() {
             assert_eq!(message.to_port.get(), 4);
             assert_eq!(
                 message.payload, b"intact",
-                "a skipped header must not shift the following delivery"
+                "malformed framing must not affect an independent link"
             );
         }
         other => panic!("expected an authenticated DATAGRAM1 delivery, got {other:?}"),
     }
     bridge.assert_scripts_clean();
-    session.close().await;
+    fresh.close().await;
 }

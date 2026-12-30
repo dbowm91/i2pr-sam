@@ -64,6 +64,7 @@ impl fmt::Debug for Credentials {
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     pub endpoint: SocketAddr,
+    /// Trusted SAM UDP service endpoint, used for sending and validating forwarded packets.
     pub datagram_endpoint: SocketAddr,
     pub datagram_forward: DatagramForwardConfig,
     pub min_version: SamVersion,
@@ -396,6 +397,7 @@ pub struct SamClient {
 
 struct Control<S> {
     reader: BufReader<S>,
+    poisoned: bool,
     /// Keeps the live-socket counter honest for every exit path, including cancellation.
     _lifetime: ReleaseOnDrop,
 }
@@ -416,18 +418,23 @@ where
         {
             return Err(SamError::Protocol(i2pr_sam_proto::ParseError::TooLong));
         }
-        self.reader.get_mut().write_all(command.as_bytes()).await?;
-        self.reader.get_mut().flush().await?;
-        let line = timeout(
-            deadline,
-            control_socket::read_line_bounded(&mut self.reader, max_frame),
-        )
-        .await
-        .map_err(|_| SamError::Timeout)??;
-        if line.is_empty() {
+        if self.poisoned {
             return Err(SamError::Closed);
         }
-        Ok(parse_line(&line)?)
+        self.poisoned = true;
+        let reply = timeout(deadline, async {
+            self.reader.get_mut().write_all(command.as_bytes()).await?;
+            self.reader.get_mut().flush().await?;
+            let line = control_socket::read_line_bounded(&mut self.reader, max_frame).await?;
+            if line.is_empty() {
+                return Err(SamError::Closed);
+            }
+            Ok(parse_line(&line)?)
+        })
+        .await
+        .map_err(|_| SamError::Timeout)??;
+        self.poisoned = false;
+        Ok(reply)
     }
 }
 
@@ -448,6 +455,12 @@ async fn resolve_identity(
         )
         .await
         .map_err(|_| IdentityFailure::LookupFailed)?;
+    if reply.words.first().map(String::as_str) != Some("NAMING")
+        || reply.words.get(1).map(String::as_str) != Some("REPLY")
+        || reply.field("RESULT") != Some("OK")
+    {
+        return Err(IdentityFailure::LookupFailed);
+    }
     let value = reply.field("VALUE").ok_or(IdentityFailure::LookupFailed)?;
     SessionIdentity::parse(value).map_err(|_| IdentityFailure::Malformed)
 }
@@ -613,6 +626,11 @@ impl SamClient {
                 self.config.max_frame_bytes,
             )
             .await?;
+        if reply.words.first().map(String::as_str) != Some("NAMING")
+            || reply.words.get(1).map(String::as_str) != Some("REPLY")
+        {
+            return Err(SamError::Rejected("unexpected NAMING response".into()));
+        }
         if reply.field("RESULT") == Some("KEY_NOT_FOUND")
             || reply.field("RESULT") == Some("NAME_NOT_FOUND")
             || reply.field("RESULT") == Some("LEASESET_NOT_FOUND")
@@ -1173,22 +1191,17 @@ impl DatagramSession {
                     .udp_socket
                     .as_ref()
                     .ok_or_else(|| SamError::Rejected("UDP forwarding socket is absent".into()))?;
-                let mut packet = vec![0; 65_507];
                 let closed = self.closed_notify.notified();
                 if self.closed.load(Ordering::Acquire) {
                     return Err(SamError::Closed);
                 }
-                let (size, _) = tokio::select! {
-                    _ = closed => return Err(SamError::Closed),
-                    result = socket.recv_from(&mut packet) => result?,
-                };
-                packet.truncate(size);
-                if size > self.config.max_datagram_bytes + 1024 {
-                    return Err(SamError::Rejected(
-                        "received datagram exceeds configured bounds".into(),
-                    ));
+                tokio::select! {
+                    _ = closed => Err(SamError::Closed),
+                    result = datagram::recv_forwarded(
+                        socket, self.config.datagram_endpoint, self.style,
+                        self.metadata, self.config.max_datagram_bytes,
+                    ) => result,
                 }
-                datagram::decode_forwarded_datagram(self.style, self.metadata, &packet)
             }
             (None, DatagramTransport::ControlSocketV1) => Err(SamError::Closed),
         }
@@ -1772,19 +1785,19 @@ impl SharedChild {
         let socket = self.datagram_socket.as_ref().ok_or_else(|| {
             SamError::Rejected("shared datagram child has no receive socket".into())
         })?;
-        let mut packet = vec![0; 65_507];
         let owner_closed = self.owner_closed.notified();
         let local_closed = self.closed_notify.notified();
         if !self.is_open() {
             return Err(SamError::Closed);
         }
-        let (size, _) = tokio::select! {
-            _ = owner_closed => return Err(SamError::Closed),
-            _ = local_closed => return Err(SamError::Closed),
-            result = socket.recv_from(&mut packet) => result?,
-        };
-        packet.truncate(size);
-        datagram::decode_forwarded_datagram(self.style, self.metadata, &packet)
+        tokio::select! {
+            _ = owner_closed => Err(SamError::Closed),
+            _ = local_closed => Err(SamError::Closed),
+            result = datagram::recv_forwarded(
+                socket, self.config.datagram_endpoint, self.style,
+                self.metadata, self.config.max_datagram_bytes,
+            ) => result,
+        }
     }
 
     pub async fn close(&self) {
@@ -1803,6 +1816,7 @@ async fn open_control(config: &ClientConfig) -> Result<(Control<TcpStream>, SamV
     resource::socket_opened();
     let mut control = Control {
         reader: BufReader::new(stream),
+        poisoned: false,
         _lifetime: ReleaseOnDrop::new(resource::socket_closed),
     };
     let auth = config
@@ -1846,7 +1860,13 @@ async fn open_control(config: &ClientConfig) -> Result<(Control<TcpStream>, SamV
             ))
         })
         .ok_or_else(|| SamError::Rejected("HELLO omitted a valid version".into()))?;
-    Ok((control, SamVersion { major, minor }))
+    let version = SamVersion { major, minor };
+    if version < config.min_version || version > config.max_version {
+        return Err(SamError::Rejected(
+            "bridge selected a version outside the requested range".into(),
+        ));
+    }
+    Ok((control, version))
 }
 
 fn version_text(version: SamVersion) -> String {
