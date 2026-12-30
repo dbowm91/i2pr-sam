@@ -126,6 +126,13 @@ message count and bytes; overflow drops the newest delivery and increments a cou
 `dropped_datagrams()` and `resource_usage()` expose. Router-controlled input never drives
 unbounded growth, and no peer-controlled panic path exists.
 
+For a control-socket datagram link, writes and command replies are serialized within the
+configured control timeout. Timed-out or cancelled framed writes close the link; the library
+never retries an application payload. An invalid delivery header or an incomplete declared
+payload also ends the link because the next frame boundary cannot be trusted. Closing or
+dropping a control datagram session releases its reader and writer; create a new session
+explicitly to recover.
+
 ## Resource observability
 
 `i2pr_sam::resource_usage()` reports live sessions, live streams, peak concurrency, open
