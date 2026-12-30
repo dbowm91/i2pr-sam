@@ -80,6 +80,12 @@ consumes that block and exposes it as `SamStream::peer()`; the first bytes read 
 stream are always application payload. Use `accept_with(true)` for `SILENT=true` accepts,
 where no block is sent.
 
+An ordinary request/response control connection's write, flush and reply share the configured
+control timeout. A timeout,
+cancellation or framing error invalidates that request/response connection so a delayed reply
+cannot answer a later request. Reconnect the client or recreate the affected session before
+retrying; this does not retry an application payload.
+
 ## Capability is learned, not assumed
 
 `SamCapabilities` starts at `Support::Unknown` and only moves to `Supported` after an
