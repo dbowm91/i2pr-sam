@@ -64,6 +64,7 @@ impl fmt::Debug for Credentials {
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     pub endpoint: SocketAddr,
+    /// Trusted SAM UDP service endpoint, used for sending and validating forwarded packets.
     pub datagram_endpoint: SocketAddr,
     pub datagram_forward: DatagramForwardConfig,
     pub min_version: SamVersion,
@@ -1173,22 +1174,17 @@ impl DatagramSession {
                     .udp_socket
                     .as_ref()
                     .ok_or_else(|| SamError::Rejected("UDP forwarding socket is absent".into()))?;
-                let mut packet = vec![0; 65_507];
                 let closed = self.closed_notify.notified();
                 if self.closed.load(Ordering::Acquire) {
                     return Err(SamError::Closed);
                 }
-                let (size, _) = tokio::select! {
-                    _ = closed => return Err(SamError::Closed),
-                    result = socket.recv_from(&mut packet) => result?,
-                };
-                packet.truncate(size);
-                if size > self.config.max_datagram_bytes + 1024 {
-                    return Err(SamError::Rejected(
-                        "received datagram exceeds configured bounds".into(),
-                    ));
+                tokio::select! {
+                    _ = closed => Err(SamError::Closed),
+                    result = datagram::recv_forwarded(
+                        socket, self.config.datagram_endpoint, self.style,
+                        self.metadata, self.config.max_datagram_bytes,
+                    ) => result,
                 }
-                datagram::decode_forwarded_datagram(self.style, self.metadata, &packet)
             }
             (None, DatagramTransport::ControlSocketV1) => Err(SamError::Closed),
         }
@@ -1772,19 +1768,19 @@ impl SharedChild {
         let socket = self.datagram_socket.as_ref().ok_or_else(|| {
             SamError::Rejected("shared datagram child has no receive socket".into())
         })?;
-        let mut packet = vec![0; 65_507];
         let owner_closed = self.owner_closed.notified();
         let local_closed = self.closed_notify.notified();
         if !self.is_open() {
             return Err(SamError::Closed);
         }
-        let (size, _) = tokio::select! {
-            _ = owner_closed => return Err(SamError::Closed),
-            _ = local_closed => return Err(SamError::Closed),
-            result = socket.recv_from(&mut packet) => result?,
-        };
-        packet.truncate(size);
-        datagram::decode_forwarded_datagram(self.style, self.metadata, &packet)
+        tokio::select! {
+            _ = owner_closed => Err(SamError::Closed),
+            _ = local_closed => Err(SamError::Closed),
+            result = datagram::recv_forwarded(
+                socket, self.config.datagram_endpoint, self.style,
+                self.metadata, self.config.max_datagram_bytes,
+            ) => result,
+        }
     }
 
     pub async fn close(&self) {

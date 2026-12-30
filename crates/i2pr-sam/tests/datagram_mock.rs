@@ -363,9 +363,10 @@ async fn h_bounded_control_socket_queue_drops_whole_datagrams_under_flood() {
 #[tokio::test]
 async fn k_forwarded_raw_with_header_true_preserves_ports_and_protocol() {
     let bridge = forwarded_raw_bridge("rwh").await;
-    let client = i2pr_sam::SamClient::connect(bridge.client_config())
-        .await
-        .unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut config = bridge.client_config();
+    config.datagram_endpoint = sender.local_addr().unwrap();
+    let client = i2pr_sam::SamClient::connect(config).await.unwrap();
     let session = client
         .create_datagram_session_with(
             &i2pr_sam::SessionDestination::Transient,
@@ -381,9 +382,7 @@ async fn k_forwarded_raw_with_header_true_preserves_ports_and_protocol() {
         .unwrap();
 
     let forwarding_port = forwarding_port(&bridge, 1);
-    UdpSocket::bind("127.0.0.1:0")
-        .await
-        .unwrap()
+    sender
         .send_to(
             b"FROM_PORT=5\nTO_PORT=6\nPROTOCOL=16\n\nheadered-payload",
             ("127.0.0.1", forwarding_port),
@@ -400,9 +399,13 @@ async fn k_forwarded_raw_with_header_true_preserves_ports_and_protocol() {
         }
         other => panic!("forwarded RAW must decode as Raw, not {other:?}"),
     }
-    bridge
-        .connection(1)
-        .assert_wrote(b"sam.udp.port=7655 HEADER=true PROTOCOL=16\n");
+    bridge.connection(1).assert_wrote(
+        format!(
+            "sam.udp.port={} HEADER=true PROTOCOL=16\n",
+            sender.local_addr().unwrap().port()
+        )
+        .as_bytes(),
+    );
     bridge.assert_scripts_clean();
     session.close().await;
 }
@@ -411,9 +414,10 @@ async fn k_forwarded_raw_with_header_true_preserves_ports_and_protocol() {
 #[tokio::test]
 async fn k_forwarded_raw_without_header_is_bare_payload_with_no_invented_metadata() {
     let bridge = forwarded_raw_bridge("rwnh").await;
-    let client = i2pr_sam::SamClient::connect(bridge.client_config())
-        .await
-        .unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut config = bridge.client_config();
+    config.datagram_endpoint = sender.local_addr().unwrap();
+    let client = i2pr_sam::SamClient::connect(config).await.unwrap();
     let session = client
         .create_datagram_session_with(
             &i2pr_sam::SessionDestination::Transient,
@@ -429,9 +433,7 @@ async fn k_forwarded_raw_without_header_is_bare_payload_with_no_invented_metadat
         .unwrap();
 
     let forwarding_port = forwarding_port(&bridge, 1);
-    UdpSocket::bind("127.0.0.1:0")
-        .await
-        .unwrap()
+    sender
         .send_to(
             b"bare-payload-with-no-header-block",
             ("127.0.0.1", forwarding_port),
@@ -567,5 +569,75 @@ async fn l_forwarded_datagram_session_keeps_its_control_socket_open_until_close(
         1,
         "close() must release the session control socket"
     );
+    bridge.assert_scripts_clean();
+}
+
+#[tokio::test]
+async fn forwarded_datagram_requires_trusted_endpoint_and_bounds_decoded_payload() {
+    use i2pr_sam::{DatagramTransport, ReceivedDatagram, SamError, SessionDestination, SessionStyle};
+
+    let bridge = support::MockBridge::start_with(vec![
+        vec![Rule::line(Match::starts_with("HELLO VERSION"), HELLO_REPLY)],
+        vec![
+            Rule::line(Match::starts_with("HELLO VERSION"), HELLO_REPLY),
+            Rule::line(
+                Match::starts_with("SESSION CREATE STYLE=DATAGRAM"),
+                SESSION_OK,
+            ),
+            Rule::line(
+                Match::exact("NAMING LOOKUP NAME=ME"),
+                &naming_me_ok(OWNER_DESTINATION),
+            ),
+        ],
+    ])
+    .await;
+    let trusted = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let untrusted = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut config = bridge.client_config();
+    config.datagram_endpoint = trusted.local_addr().unwrap();
+    config.max_datagram_bytes = 4;
+    let client = i2pr_sam::SamClient::connect(config).await.unwrap();
+    let session = client
+        .create_datagram_session_with(
+            &SessionDestination::Transient,
+            "trusted",
+            SessionStyle::Datagram,
+            DatagramTransport::UdpForward,
+            &[],
+        )
+        .await
+        .unwrap();
+    let destination = ("127.0.0.1", forwarding_port(&bridge, 1));
+    let frame = format!("{THIRD_DESTINATION} FROM_PORT=1 TO_PORT=2\nfake");
+    untrusted.send_to(frame.as_bytes(), destination).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), session.recv())
+            .await
+            .is_err()
+    );
+    for payload in ["", "12345"] {
+        let frame = format!("{THIRD_DESTINATION}\n{payload}");
+        trusted.send_to(frame.as_bytes(), destination).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), session.recv())
+                .await
+                .unwrap(),
+            Err(SamError::Rejected(_))
+        ));
+    }
+    let frame = format!("{THIRD_DESTINATION} FROM_PORT=1 TO_PORT=2\nreal");
+    trusted.send_to(frame.as_bytes(), destination).await.unwrap();
+    match tokio::time::timeout(Duration::from_secs(2), session.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        ReceivedDatagram::Authenticated(message) => {
+            assert_eq!(message.source.as_str(), THIRD_DESTINATION);
+            assert_eq!(message.payload, b"real");
+        }
+        other => panic!("expected datagram, got {other:?}"),
+    }
+    session.close().await;
     bridge.assert_scripts_clean();
 }

@@ -68,6 +68,16 @@ DATAGRAM2 and DATAGRAM3 are refused for the control-socket transport before any 
 sent, because the specification excludes the v1/v2 mechanism for those styles. Shared
 subsessions never expose the control-socket datagram path at all.
 
+For UDP forwarding (ordinary sessions and shared children), `ClientConfig.datagram_endpoint`
+must be the trusted bridge's exact UDP source address and port as well as its send endpoint.
+Packets from any other endpoint are discarded before the advertised source is parsed.
+The client never learns a source from the first received packet. A bridge that forwards
+from a different endpoint is not compatible with this policy; use the ordinary control-socket
+transport where supported instead. This check is not cryptographic UDP authentication:
+keep the bridge and forwarding socket on a trusted local network and protect against
+source spoofing. The decoded payload must be nonempty and within `max_datagram_bytes`
+regardless of the forwarding header size.
+
 Forwarded RAW metadata is conditional: with `HEADER=true` (the default from SAM 3.2) the
 bridge prepends FROM_PORT/TO_PORT/PROTOCOL; without it the datagram is bare payload and the
 client reports the session's configured protocol rather than inventing wire metadata.
