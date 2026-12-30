@@ -344,6 +344,7 @@ pub struct ControlDatagramLink {
     closed: Arc<tokio::sync::Notify>,
     dead: Arc<std::sync::atomic::AtomicBool>,
     reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    reader_abort: tokio::task::AbortHandle,
     control_timeout: Duration,
     max_frame_bytes: usize,
     max_datagram_bytes: usize,
@@ -353,6 +354,25 @@ pub struct ControlDatagramLink {
 struct DatagramWriter {
     half: tokio::net::tcp::OwnedWriteHalf,
     _lifetime: Arc<ReleaseOnDrop>,
+}
+
+struct DatagramTransaction<'a> {
+    writer: &'a mut Option<DatagramWriter>,
+    dead: &'a AtomicBool,
+    closed: &'a Notify,
+    reader_abort: &'a tokio::task::AbortHandle,
+    completed: bool,
+}
+
+impl Drop for DatagramTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.dead.store(true, Ordering::Release);
+            self.closed.notify_waiters();
+            self.reader_abort.abort();
+            drop(self.writer.take());
+        }
+    }
 }
 
 impl ControlDatagramLink {
@@ -391,6 +411,7 @@ impl ControlDatagramLink {
             max_inbox_messages,
             max_inbox_bytes,
             lifetime.clone(),
+            control_timeout,
         ));
         Self {
             id,
@@ -403,6 +424,7 @@ impl ControlDatagramLink {
             inbox,
             closed,
             dead,
+            reader_abort: reader.abort_handle(),
             reader: Mutex::new(Some(reader)),
             control_timeout,
             max_frame_bytes,
@@ -417,26 +439,30 @@ impl ControlDatagramLink {
 
     /// Send a command line and await the matching reply.
     pub async fn command(&self, command: &str) -> Result<Line, SamError> {
-        if self.is_dead() {
-            return Err(SamError::Closed);
-        }
-        let (sender, receiver) = oneshot::channel();
-        self.waiters.lock().await.push_back(sender);
-        if let Err(error) = self.write_line(command).await {
-            self.fail_waiters(&error).await;
-            return Err(error);
-        }
-        match timeout(self.control_timeout, receiver).await {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(_)) => Err(SamError::Closed),
-            Err(_) => {
-                self.fail_waiters(&SamError::Timeout).await;
-                Err(SamError::Timeout)
-            }
-        }
+        self.validate_command(command)?;
+        timeout(self.control_timeout, async {
+            let mut writer = self.writer.lock().await;
+            let closed = self.closed.notified();
+            let mut transaction = self.transaction(&mut writer)?;
+            let (sender, receiver) = oneshot::channel();
+            self.waiters.lock().await.push_back(sender);
+            let result = tokio::select! {
+                _ = closed => Err(SamError::Closed),
+                result = async {
+                    let writer = &mut transaction.writer.as_mut().ok_or(SamError::Closed)?.half;
+                    writer.write_all(command.as_bytes()).await?;
+                    writer.flush().await?;
+                    receiver.await.map_err(|_| SamError::Closed)?
+                } => result,
+            };
+            transaction.completed = result.is_ok();
+            result
+        })
+        .await
+        .map_err(|_| SamError::Timeout)?
     }
 
-    async fn write_line(&self, command: &str) -> Result<(), SamError> {
+    fn validate_command(&self, command: &str) -> Result<(), SamError> {
         if command.len() > self.max_frame_bytes
             || !command.ends_with('\n')
             || command.bytes().filter(|b| *b == b'\n').count() != 1
@@ -444,11 +470,23 @@ impl ControlDatagramLink {
         {
             return Err(SamError::Protocol(i2pr_sam_proto::ParseError::TooLong));
         }
-        let mut writer = self.writer.lock().await;
-        let writer = &mut writer.as_mut().ok_or(SamError::Closed)?.half;
-        writer.write_all(command.as_bytes()).await?;
-        writer.flush().await?;
         Ok(())
+    }
+
+    fn transaction<'a>(
+        &'a self,
+        writer: &'a mut Option<DatagramWriter>,
+    ) -> Result<DatagramTransaction<'a>, SamError> {
+        if self.is_dead() || writer.is_none() {
+            return Err(SamError::Closed);
+        }
+        Ok(DatagramTransaction {
+            writer,
+            dead: &self.dead,
+            closed: &self.closed,
+            reader_abort: &self.reader_abort,
+            completed: false,
+        })
     }
 
     /// Send one direct datagram, written as a single frame to avoid interleaving.
@@ -463,15 +501,26 @@ impl ControlDatagramLink {
                 "datagram payload outside configured bounds".into(),
             ));
         }
-        if self.is_dead() {
-            return Err(SamError::Closed);
-        }
-        let mut writer = self.writer.lock().await;
-        let writer = &mut writer.as_mut().ok_or(SamError::Closed)?.half;
-        writer.write_all(command.as_bytes()).await?;
-        writer.write_all(payload).await?;
-        writer.flush().await?;
-        Ok(())
+        self.validate_command(command)?;
+        timeout(self.control_timeout, async {
+            let mut writer = self.writer.lock().await;
+            let closed = self.closed.notified();
+            let mut transaction = self.transaction(&mut writer)?;
+            let result = tokio::select! {
+                _ = closed => Err(SamError::Closed),
+                result = async {
+                    let writer = &mut transaction.writer.as_mut().ok_or(SamError::Closed)?.half;
+                    writer.write_all(command.as_bytes()).await?;
+                    writer.write_all(payload).await?;
+                    writer.flush().await?;
+                    Ok(())
+                } => result,
+            };
+            transaction.completed = result.is_ok();
+            result
+        })
+        .await
+        .map_err(|_| SamError::Timeout)?
     }
 
     async fn fail_waiters(&self, error: &SamError) {
@@ -547,38 +596,18 @@ async fn read_loop(
     inbox_capacity: usize,
     inbox_bytes: usize,
     _lifetime: Arc<ReleaseOnDrop>,
+    control_timeout: Duration,
 ) {
     let mut reader = socket;
     let _ = (inbox_capacity, inbox_bytes);
     loop {
         let raw = match read_line_bounded(&mut reader, max_frame_bytes).await {
-            Ok(raw) => raw,
-            Err(_error) => {
-                // Transport failures end the session exactly like EOF: every waiter and
-                // every queued delivery learns the link is closed.
-                dead.store(true, std::sync::atomic::Ordering::Release);
-                closed.notify_waiters();
-                inbox.wake_all().await;
-                let mut pending = waiters.lock().await;
-                for waiter in pending.drain(..) {
-                    let _ = waiter.send(Err(SamError::Closed));
-                }
-                return;
-            }
+            Ok(raw) if !raw.is_empty() => raw,
+            _ => break,
         };
-        if raw.is_empty() {
-            dead.store(true, std::sync::atomic::Ordering::Release);
-            closed.notify_waiters();
-            inbox.wake_all().await;
-            let mut pending = waiters.lock().await;
-            for waiter in pending.drain(..) {
-                let _ = waiter.send(Err(SamError::Closed));
-            }
-            return;
-        }
         let line = match parse_line(&raw) {
             Ok(line) => line,
-            Err(_) => continue,
+            Err(_) => break,
         };
         match IncomingKind::classify(&line) {
             IncomingKind::DatagramDelivery | IncomingKind::RawDelivery => {
@@ -590,22 +619,17 @@ async fn read_loop(
                 };
                 let header = match header {
                     Ok(header) => header,
-                    Err(_) => continue,
+                    Err(_) => break,
                 };
-                let payload =
-                    match read_exact_bounded(&mut reader, header.size, max_datagram_bytes).await {
-                        Ok(payload) => payload,
-                        Err(_) => {
-                            dead.store(true, std::sync::atomic::Ordering::Release);
-                            closed.notify_waiters();
-                            inbox.wake_all().await;
-                            let mut pending = waiters.lock().await;
-                            for waiter in pending.drain(..) {
-                                let _ = waiter.send(Err(SamError::Closed));
-                            }
-                            return;
-                        }
-                    };
+                let payload = match timeout(
+                    control_timeout,
+                    read_exact_bounded(&mut reader, header.size, max_datagram_bytes),
+                )
+                .await
+                {
+                    Ok(Ok(payload)) => payload,
+                    _ => break,
+                };
                 let datagram = build_datagram(raw_mode, header, payload);
                 inbox.push(datagram).await;
             }
@@ -623,6 +647,13 @@ async fn read_loop(
                 }
             }
         }
+    }
+    dead.store(true, Ordering::Release);
+    closed.notify_waiters();
+    inbox.wake_all().await;
+    let mut pending = waiters.lock().await;
+    for waiter in pending.drain(..) {
+        let _ = waiter.send(Err(SamError::Closed));
     }
 }
 
