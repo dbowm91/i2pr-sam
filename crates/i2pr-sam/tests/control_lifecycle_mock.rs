@@ -73,11 +73,6 @@ async fn control_datagram_close_drop_and_eof_release_socket_ownership() {
         )
         .await
         .unwrap();
-    bridge
-        .wait_for("bridge closed the session", || {
-            bridge.live_connections() == 1
-        })
-        .await;
     for _ in 0..2 {
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), eof.recv())
@@ -87,6 +82,9 @@ async fn control_datagram_close_drop_and_eof_release_socket_ownership() {
         ));
     }
     eof.close().await;
+    bridge
+        .wait_for("peer EOF session released", || bridge.live_connections() == 1)
+        .await;
     assert_eq!(resource_usage().live_sockets, baseline);
     bridge.assert_scripts_clean();
 }
