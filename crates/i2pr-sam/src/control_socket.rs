@@ -11,7 +11,15 @@ use i2pr_sam_proto::{
     AuthenticatedDatagram, DatagramDelivery, Destination, I2pProtocol, IncomingKind, Line, Port,
     RawDatagram, ReceivedDatagram, SessionStyle, parse_line,
 };
-use std::{collections::VecDeque, str, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    str,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 /// One command's pending reply slot.
 type PendingReply = oneshot::Sender<Result<Line, SamError>>;
@@ -27,7 +35,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::SamError;
+use crate::{SamError, resource::ReleaseOnDrop};
 
 /// Bounded receive queue for control-socket datagram deliveries.
 ///
@@ -106,7 +114,16 @@ impl DatagramInbox {
 
     /// Take the oldest delivery, waiting until one arrives or `closed` fires.
     pub async fn recv(&self, closed: &Notify) -> Option<ReceivedDatagram> {
+        self.recv_until(closed, None).await
+    }
+
+    async fn recv_until(
+        &self,
+        closed: &Notify,
+        dead: Option<&AtomicBool>,
+    ) -> Option<ReceivedDatagram> {
         loop {
+            let closed_notification = closed.notified();
             {
                 let mut state = self.queue.lock().await;
                 if let Some(datagram) = state.queue.pop_front() {
@@ -114,9 +131,12 @@ impl DatagramInbox {
                     return Some(datagram);
                 }
             }
+            if dead.is_some_and(|dead| dead.load(Ordering::Acquire)) {
+                return None;
+            }
             tokio::select! {
                 _ = self.notify.notified() => {}
-                _ = closed.notified() => return None,
+                _ = closed_notification => return None,
             }
         }
     }
@@ -318,7 +338,7 @@ fn strip_line_ending(line: &[u8]) -> &[u8] {
 pub struct ControlDatagramLink {
     id: String,
     style: SessionStyle,
-    writer: Mutex<tokio::net::tcp::OwnedWriteHalf>,
+    writer: Mutex<Option<DatagramWriter>>,
     waiters: Arc<Mutex<WaiterQueue>>,
     inbox: Arc<DatagramInbox>,
     closed: Arc<tokio::sync::Notify>,
@@ -328,6 +348,11 @@ pub struct ControlDatagramLink {
     max_frame_bytes: usize,
     max_datagram_bytes: usize,
     unexpected: Arc<std::sync::atomic::AtomicU64>,
+}
+
+struct DatagramWriter {
+    half: tokio::net::tcp::OwnedWriteHalf,
+    _lifetime: Arc<ReleaseOnDrop>,
 }
 
 impl ControlDatagramLink {
@@ -347,6 +372,7 @@ impl ControlDatagramLink {
         max_inbox_bytes: usize,
     ) -> Self {
         crate::resource::socket_opened();
+        let lifetime = Arc::new(ReleaseOnDrop::new(crate::resource::socket_closed));
         let (read_half, write_half) = stream.into_split();
         let inbox = Arc::new(DatagramInbox::new(max_inbox_messages, max_inbox_bytes));
         let waiters = Arc::new(Mutex::new(VecDeque::new()));
@@ -364,11 +390,15 @@ impl ControlDatagramLink {
             max_datagram_bytes,
             max_inbox_messages,
             max_inbox_bytes,
+            lifetime.clone(),
         ));
         Self {
             id,
             style,
-            writer: Mutex::new(write_half),
+            writer: Mutex::new(Some(DatagramWriter {
+                half: write_half,
+                _lifetime: lifetime,
+            })),
             waiters,
             inbox,
             closed,
@@ -415,6 +445,7 @@ impl ControlDatagramLink {
             return Err(SamError::Protocol(i2pr_sam_proto::ParseError::TooLong));
         }
         let mut writer = self.writer.lock().await;
+        let writer = &mut writer.as_mut().ok_or(SamError::Closed)?.half;
         writer.write_all(command.as_bytes()).await?;
         writer.flush().await?;
         Ok(())
@@ -435,19 +466,11 @@ impl ControlDatagramLink {
         if self.is_dead() {
             return Err(SamError::Closed);
         }
-        let write_result = {
-            let mut writer = self.writer.lock().await;
-            match writer.write_all(command.as_bytes()).await {
-                Ok(()) => writer.write_all(payload).await,
-                Err(error) => Err(error),
-            }
-        };
-        if let Err(error) = write_result {
-            return Err(SamError::Io(error));
-        }
-        if let Err(error) = self.writer.lock().await.flush().await {
-            return Err(SamError::Io(error));
-        }
+        let mut writer = self.writer.lock().await;
+        let writer = &mut writer.as_mut().ok_or(SamError::Closed)?.half;
+        writer.write_all(command.as_bytes()).await?;
+        writer.write_all(payload).await?;
+        writer.flush().await?;
         Ok(())
     }
 
@@ -460,7 +483,10 @@ impl ControlDatagramLink {
 
     /// Take the oldest delivered datagram, or `Closed` when the session ends.
     pub async fn recv_datagram(&self) -> Result<ReceivedDatagram, SamError> {
-        self.inbox.recv(&self.closed).await.ok_or(SamError::Closed)
+        self.inbox
+            .recv_until(&self.closed, Some(&self.dead))
+            .await
+            .ok_or(SamError::Closed)
     }
 
     pub async fn dropped_datagrams(&self) -> u64 {
@@ -494,8 +520,17 @@ impl ControlDatagramLink {
             handle.abort();
             let _ = handle.await;
         }
-        let mut writer = self.writer.lock().await;
-        let _ = writer.shutdown().await;
+        if let Some(mut writer) = self.writer.lock().await.take() {
+            let _ = writer.half.shutdown().await;
+        }
+    }
+}
+
+impl Drop for ControlDatagramLink {
+    fn drop(&mut self) {
+        if let Some(handle) = self.reader.get_mut().take() {
+            handle.abort();
+        }
     }
 }
 
@@ -511,6 +546,7 @@ async fn read_loop(
     max_datagram_bytes: usize,
     inbox_capacity: usize,
     inbox_bytes: usize,
+    _lifetime: Arc<ReleaseOnDrop>,
 ) {
     let mut reader = socket;
     let _ = (inbox_capacity, inbox_bytes);
