@@ -83,7 +83,9 @@ async fn control_datagram_close_drop_and_eof_release_socket_ownership() {
     }
     eof.close().await;
     bridge
-        .wait_for("peer EOF session released", || bridge.live_connections() == 1)
+        .wait_for("peer EOF session released", || {
+            bridge.live_connections() == 1
+        })
         .await;
     assert_eq!(resource_usage().live_sockets, baseline);
     bridge.assert_scripts_clean();
